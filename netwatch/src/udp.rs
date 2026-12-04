@@ -1666,6 +1666,47 @@ mod tests {
         Ok(sources)
     }
 
+    /// A send that names its source address reaches a promoted peer like any
+    /// other. The hundred sends promote the peer, as they do in
+    /// [`recv_order`], so the last of them leaves on its connected socket:
+    /// with the source address in an `IP_PKTINFO` control message, which on
+    /// Apple platforms noq-udp sends since 1.6.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[tokio::test]
+    async fn test_send_with_a_source_address_reaches_a_promoted_peer() -> TestResult {
+        use std::time::Duration;
+
+        let sender = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        let src_ip = Some(sender.local_addr()?.ip());
+        let peer = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        let destination = peer.local_addr()?;
+        let send = async |contents: &[u8]| {
+            let transmit = Transmit {
+                destination,
+                ecn: None,
+                contents,
+                segment_size: None,
+                src_ip,
+            };
+            std::future::poll_fn(|cx| sender.poll_send_noq(cx, &transmit)).await
+        };
+        for _ in 0..100 {
+            send(b"promote").await?;
+        }
+        send(b"last").await?;
+
+        let mut buf = [0u8; 64];
+        loop {
+            let (n, from) = tokio::time::timeout(Duration::from_secs(5), peer.recv_from(&mut buf))
+                .await
+                .expect("the send from the connected socket must arrive")?;
+            assert_eq!(from, sender.local_addr()?);
+            if &buf[..n] == b"last" {
+                return Ok(());
+            }
+        }
+    }
+
     /// Two promoted peers and an unpromoted sender all have datagrams
     /// waiting. Each receive must come from the next socket in turn, so that
     /// a socket that stays readable cannot keep the others from being read:
