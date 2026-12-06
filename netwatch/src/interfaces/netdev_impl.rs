@@ -18,6 +18,9 @@ const IFF_UP: u32 = 0x1;
 const IFF_LOOPBACK: u32 = 0x8;
 /// The point-to-point flag, as every platform but Windows numbers it.
 const IFF_POINTOPOINT: u32 = 0x10;
+/// The type Linux gives an interface with no link-layer header (`ARPHRD_NONE`),
+/// which netdev has no name for.
+const ARPHRD_NONE: u32 = 0xFFFE;
 
 /// The platform whose way of telling a tunnel interface applies, see
 /// [`is_tunnel`]. A parameter rather than a `cfg`, so every platform's rules
@@ -26,8 +29,10 @@ const IFF_POINTOPOINT: u32 = 0x10;
 #[cfg_attr(not(test), allow(dead_code))]
 enum TunnelRules {
     /// Linux and Android: a tun device, WireGuard and the IP-in-IP tunnels all
-    /// set the point-to-point flag. The type is no help: most report
-    /// `ARPHRD_NONE`, which says nothing, and an Android app may not read it.
+    /// set the point-to-point flag. An XFRM (IPsec) interface does not, and is
+    /// known by its type alone: `ARPHRD_NONE`, an interface with no link-layer
+    /// header, which the others mostly report as well. An Android app may not
+    /// read the type.
     Linux,
     /// macOS, iOS and tvOS: by name. The point-to-point flag is on the
     /// cellular interface as well, and the type netdev reports says how an
@@ -80,7 +85,7 @@ fn is_tunnel(rules: TunnelRules, if_type: InterfaceType, flags: u32, name: &str)
             if name.starts_with("clat") || name.starts_with("v4-") {
                 return false;
             }
-            typed || point_to_point
+            typed || point_to_point || if_type == InterfaceType::UnknownWithValue(ARPHRD_NONE)
         }
         TunnelRules::Apple => {
             typed
@@ -364,6 +369,9 @@ mod tests {
         assert!(is_tunnel(Linux, T::UnknownWithValue(65534), P2P, "wg0"));
         assert!(is_tunnel(Linux, T::Tunnel, UP, "tunl0"));
         assert!(is_tunnel(Linux, T::Ppp, P2P, "ppp0"));
+        // An XFRM (IPsec) interface: no link-layer header, and no flag but NOARP.
+        assert!(is_tunnel(Linux, T::UnknownWithValue(65534), UP | 0x80, "xfrm0"));
+        assert!(!is_tunnel(Linux, T::Unknown, UP | 0x80, "dummy0"));
         assert!(!is_tunnel(Linux, T::Ethernet, UP, "eth0"));
         assert!(!is_tunnel(Linux, T::Wireless80211, UP, "wlan0"));
         assert!(!is_tunnel(Linux, T::Bridge, UP, "docker0"));
