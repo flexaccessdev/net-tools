@@ -43,6 +43,7 @@ pub(super) async fn get_state() -> State {
         flags: if is_up { IFF_UP } else { 0 },
         mac_addr: None,
         addrs: Vec::new(),
+        is_tunnel: false,
     };
 
     State {

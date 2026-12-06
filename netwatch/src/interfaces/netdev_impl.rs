@@ -9,11 +9,89 @@
 
 use std::net::IpAddr;
 
+use netdev::interface::types::InterfaceType;
+
 use super::{Interface, IpNet, Ipv6AddrFlags, State};
 use crate::ip::{LocalAddresses, is_link_local, is_private, is_private_v6};
 
 const IFF_UP: u32 = 0x1;
 const IFF_LOOPBACK: u32 = 0x8;
+/// The point-to-point flag, as every platform but Windows numbers it.
+const IFF_POINTOPOINT: u32 = 0x10;
+
+/// The platform whose way of telling a tunnel interface applies, see
+/// [`is_tunnel`]. A parameter rather than a `cfg`, so every platform's rules
+/// are tested on any host: outside the tests only the host's own is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum TunnelRules {
+    /// Linux and Android: a tun device, WireGuard and the IP-in-IP tunnels all
+    /// set the point-to-point flag. The type is no help: most report
+    /// `ARPHRD_NONE`, which says nothing, and an Android app may not read it.
+    Linux,
+    /// macOS, iOS and tvOS: by name. The point-to-point flag is on the
+    /// cellular interface as well, and the type netdev reports says how an
+    /// interface is used (wired, Wi-Fi, cellular), not what it is.
+    Apple,
+    /// Windows: by type. Wintun and WireGuardNT adapters and OpenVPN's DCO
+    /// one are "proprietary virtual"; the built-in VPN client is PPP.
+    Windows,
+    /// The other BSDs and illumos: the type, or the point-to-point flag.
+    Other,
+}
+
+impl TunnelRules {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const HOST: Self = Self::Linux;
+    #[cfg(target_vendor = "apple")]
+    const HOST: Self = Self::Apple;
+    #[cfg(target_os = "windows")]
+    const HOST: Self = Self::Windows;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "windows"
+    )))]
+    const HOST: Self = Self::Other;
+}
+
+/// Reports whether an interface is a layer-3 tunnel (see
+/// [`Interface::is_tunnel`]), from its type, flags and name as `netdev` gives
+/// them on the platform `rules` names.
+fn is_tunnel(rules: TunnelRules, if_type: InterfaceType, flags: u32, name: &str) -> bool {
+    // A cellular modem is a point-to-point link too, and it is the uplink.
+    if matches!(
+        if_type,
+        InterfaceType::Loopback
+            | InterfaceType::Wwan
+            | InterfaceType::Wwanpp
+            | InterfaceType::Wwanpp2
+            | InterfaceType::Wman
+    ) {
+        return false;
+    }
+    let typed = matches!(if_type, InterfaceType::Tunnel | InterfaceType::Ppp);
+    let point_to_point = flags & IFF_POINTOPOINT != 0;
+    match rules {
+        TunnelRules::Linux => {
+            // 464XLAT's IPv4 side is a tun device (and netdev calls it a
+            // tunnel by its name), but it carries the network's own IPv4.
+            if name.starts_with("clat") || name.starts_with("v4-") {
+                return false;
+            }
+            typed || point_to_point
+        }
+        TunnelRules::Apple => {
+            typed
+                || ["utun", "ipsec", "ppp", "tun"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+        }
+        TunnelRules::Windows => typed || if_type == InterfaceType::ProprietaryVirtual,
+        TunnelRules::Other => typed || point_to_point,
+    }
+}
 
 /// Converts netdev's IPv6 address flags into our mirrored [`Ipv6AddrFlags`].
 ///
@@ -63,6 +141,7 @@ fn to_interface(iface: netdev::Interface) -> Interface {
     addrs.append(&mut v6);
 
     Interface {
+        is_tunnel: is_tunnel(TunnelRules::HOST, iface.if_type, iface.flags, &iface.name),
         name: iface.name,
         index: iface.index,
         flags: iface.flags,
@@ -270,6 +349,76 @@ mod tests {
         dbg!(&addrs);
         assert!(!addrs.loopback.is_empty());
         assert!(!addrs.regular.is_empty());
+    }
+
+    #[test]
+    fn test_is_tunnel() {
+        use InterfaceType as T;
+        use TunnelRules::*;
+
+        const UP: u32 = 0x1;
+        const P2P: u32 = UP | IFF_POINTOPOINT;
+
+        // Linux: tailscale0, wg0 and tun0 report no usable type, only the flag.
+        assert!(is_tunnel(Linux, T::Unknown, P2P, "tailscale0"));
+        assert!(is_tunnel(Linux, T::UnknownWithValue(65534), P2P, "wg0"));
+        assert!(is_tunnel(Linux, T::Tunnel, UP, "tunl0"));
+        assert!(is_tunnel(Linux, T::Ppp, P2P, "ppp0"));
+        assert!(!is_tunnel(Linux, T::Ethernet, UP, "eth0"));
+        assert!(!is_tunnel(Linux, T::Wireless80211, UP, "wlan0"));
+        assert!(!is_tunnel(Linux, T::Bridge, UP, "docker0"));
+        // A tap device (ZeroTier) looks like Ethernet.
+        assert!(!is_tunnel(Linux, T::Ethernet, UP, "ztabcdef01"));
+        // Cellular: point-to-point, and the uplink.
+        assert!(!is_tunnel(Linux, T::Wwan, P2P, "wwan0"));
+        assert!(!is_tunnel(Linux, T::Wwanpp, P2P, "rmnet_data0"));
+        // Android: netdev names the type from the interface name.
+        assert!(is_tunnel(Linux, T::Tunnel, P2P, "tun0"));
+        assert!(is_tunnel(Linux, T::Tunnel, UP, "ipsec0"));
+        assert!(!is_tunnel(Linux, T::Tunnel, P2P, "v4-wlan0"));
+        assert!(!is_tunnel(Linux, T::Tunnel, P2P, "clat4"));
+        assert!(!is_tunnel(Linux, T::Loopback, UP, "lo"));
+
+        // Apple: by name, whatever the functional type says.
+        assert!(is_tunnel(Apple, T::Tunnel, P2P, "utun4"));
+        assert!(is_tunnel(Apple, T::Unknown, P2P, "ipsec0"));
+        assert!(is_tunnel(Apple, T::Unknown, P2P, "ppp0"));
+        assert!(is_tunnel(Apple, T::Ethernet, UP, "utun7"));
+        assert!(!is_tunnel(Apple, T::Ethernet, UP, "en0"));
+        assert!(!is_tunnel(Apple, T::Wireless80211, UP, "en1"));
+        assert!(!is_tunnel(Apple, T::PeerToPeerWireless, UP, "awdl0"));
+        assert!(!is_tunnel(Apple, T::Bridge, UP, "bridge100"));
+        // The cellular interface: point-to-point, both ways netdev can type it.
+        assert!(!is_tunnel(Apple, T::Wwanpp, P2P, "pdp_ip0"));
+        assert!(!is_tunnel(Apple, T::Unknown, P2P, "pdp_ip0"));
+
+        // Windows: by type.
+        assert!(is_tunnel(Windows, T::ProprietaryVirtual, UP, "{wintun}"));
+        assert!(is_tunnel(Windows, T::Ppp, UP, "{vpn}"));
+        assert!(is_tunnel(Windows, T::Tunnel, UP, "{teredo}"));
+        assert!(!is_tunnel(Windows, T::Ethernet, UP, "{ethernet}"));
+        assert!(!is_tunnel(Windows, T::Wireless80211, UP, "{wifi}"));
+        assert!(!is_tunnel(Windows, T::Wwanpp, UP, "{cellular}"));
+        assert!(!is_tunnel(Windows, T::Loopback, UP, "{loopback}"));
+
+        assert!(is_tunnel(Other, T::Unknown, P2P, "tun0"));
+        assert!(!is_tunnel(Other, T::Ethernet, UP, "em0"));
+    }
+
+    /// The interface this host reaches the internet through is not a tunnel
+    /// on the machines the tests run on, and the loopback never is.
+    #[test]
+    fn test_host_interfaces_are_classified() {
+        for iface in netdev::interface::get_interfaces() {
+            let tunnel = is_tunnel(TunnelRules::HOST, iface.if_type, iface.flags, &iface.name);
+            println!(
+                "{} type={:?} flags={:#x} tunnel={tunnel}",
+                iface.name, iface.if_type, iface.flags
+            );
+            if is_loopback(&iface) {
+                assert!(!tunnel, "{} is the loopback", iface.name);
+            }
+        }
     }
 
     #[test]

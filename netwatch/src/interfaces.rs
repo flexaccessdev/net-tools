@@ -198,6 +198,8 @@ pub struct Interface {
     mac_addr: Option<[u8; 6]>,
     /// The IP networks assigned to the interface.
     addrs: Vec<IpNet>,
+    /// Whether this is a layer-3 tunnel, see [`Interface::is_tunnel`].
+    is_tunnel: bool,
 }
 
 impl PartialEq for Interface {
@@ -206,6 +208,7 @@ impl PartialEq for Interface {
             && self.name == other.name
             && self.flags == other.flags
             && self.mac_addr == other.mac_addr
+            && self.is_tunnel == other.is_tunnel
     }
 }
 
@@ -227,6 +230,22 @@ impl Interface {
         self.addrs.iter().cloned()
     }
 
+    /// Is this a layer-3 tunnel: the interface of a VPN (WireGuard, Tailscale,
+    /// OpenVPN in tun mode, IPsec, PPP) or of an IP-in-IP tunnel?
+    ///
+    /// Read from what the platform reports about the interface: its type, its
+    /// point-to-point flag, or on Apple platforms its name. A VPN that presents
+    /// an Ethernet-like interface (a TAP device, as ZeroTier and OpenVPN in tap
+    /// mode use) is not recognized, and neither is anything on a platform
+    /// without interface types (always `false` there). A cellular modem is
+    /// never a tunnel, although it is a point-to-point link too.
+    ///
+    /// A PPPoE uplink is a tunnel by this definition, so a caller that wants
+    /// VPNs only also has to look at where the default route goes.
+    pub fn is_tunnel(&self) -> bool {
+        self.is_tunnel
+    }
+
     /// Creates a fake interface for usage in tests.
     ///
     /// This allows tests to be independent of the host interfaces.
@@ -239,6 +258,7 @@ impl Interface {
             addrs: vec![IpNet::V4(
                 Ipv4Net::new(Ipv4Addr::new(192, 168, 0, 189), 24).unwrap(),
             )],
+            is_tunnel: false,
         }
     }
 }
